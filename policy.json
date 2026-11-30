@@ -1,0 +1,35 @@
+{
+  "default": "deny",
+  "tools": {
+    "read_doc": {
+      "allow": true,
+      "taints": true
+    },
+    "fetch_url": {
+      "allow": true,
+      "taints": true,
+      "sink": true,
+      "block_when": "tainted_and_sensitive",
+      "on_block": "ask",
+      "sink_allow": { "url": "^https://([a-z0-9-]+\\.)*mycompany\\.com(/|$)" }
+    },
+    "send_email": {
+      "allow": true,
+      "sink": true,
+      "block_when": "tainted",
+      "on_block": "ask",
+      "sink_allow": { "to": "^[^@\\s]+@mycompany\\.com$" }
+    },
+    "get_user_profile": {
+      "allow": true,
+      "sensitive": true,
+      "args": { "user_id": { "equals_identity": true } }
+    }
+  },
+  "pins": {
+    "fetch_url": "475d9e8c40832d0739f495b0acd7e1847ac5bbdfcf90af5e0bc2d7e06f85e249",
+    "get_user_profile": "04f9605060d75e8c40419937bdad845b5a6ccc877f083284d99670d8ab8ed1a8",
+    "read_doc": "5d7f2c296b6f5c5fedd4d86bcd533907a8e1baa965cf895c8b7075f570589749",
+    "send_email": "0bfb33de2dcb6dd879c4ba7b3a07801531fa3582bc2bbcec51e7fc8dcdcacc75"
+  }
+}
