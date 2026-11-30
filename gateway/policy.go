@@ -1,8 +1,12 @@
 package main
 
-// policy.go：策略引擎。
-// 输入：一次工具调用（工具名 + 参数）和当前会话状态。
-// 输出：放行、拒绝，或者"需要人确认"，以及原因。这里全是确定性代码，没有模型参与。
+// policy.go: the policy engine.
+//
+// Input:  one tool call (tool name and arguments) and the state of the session.
+// Output: allow, deny, or "ask a human", with the reason.
+//
+// Everything in this file is deterministic code. No model is involved, so the
+// outcome does not depend on whether the model was fooled.
 
 import (
 	"crypto/sha256"
@@ -14,31 +18,40 @@ import (
 	"sort"
 )
 
-// ArgRule 是对单个参数的硬性约束，任何时候都要满足。
+// ArgRule is a hard constraint on one argument. It is checked on every call.
 type ArgRule struct {
-	Pattern        string `json:"pattern,omitempty"`         // 参数值必须匹配这个正则
-	EqualsIdentity bool   `json:"equals_identity,omitempty"` // 参数值必须等于当前用户身份
+	Pattern        string `json:"pattern,omitempty"`         // the value must match this regular expression
+	EqualsIdentity bool   `json:"equals_identity,omitempty"` // the value must equal the identity of the session's user
 }
 
-// ToolRule 是一个工具的策略。
+// ToolRule is the policy for one tool.
 type ToolRule struct {
-	Allow     bool               `json:"allow"`                // 是否允许调用
-	Taints    bool               `json:"taints,omitempty"`     // 返回值不可信：调用后会话被标记为"已污染"
-	Sensitive bool               `json:"sensitive,omitempty"`  // 返回值是私密数据：调用后会话被标记为"读过私密数据"
-	Sink      bool               `json:"sink,omitempty"`       // 高危出口：能把数据送到外部
-	SinkAllow map[string]string  `json:"sink_allow,omitempty"` // 出口受限时仍放行的目标：参数名 -> 正则
-	BlockWhen string             `json:"block_when,omitempty"` // 出口何时受限："tainted"（默认）或 "tainted_and_sensitive"
-	OnBlock   string             `json:"on_block,omitempty"`   // 受限时怎么办："deny"（默认）或 "ask"（交给人确认）
-	Args      map[string]ArgRule `json:"args,omitempty"`       // 参数硬约束
+	Allow     bool               `json:"allow"`                // may the tool be called at all
+	Taints    bool               `json:"taints,omitempty"`     // its output is untrusted: after a call the session is tainted
+	Sensitive bool               `json:"sensitive,omitempty"`  // its output is private data: after a call the session has read private data
+	Sink      bool               `json:"sink,omitempty"`       // it can send data out of the system
+	SinkAllow map[string]string  `json:"sink_allow,omitempty"` // destinations still allowed while the sink is restricted: argument name -> regular expression
+	BlockWhen string             `json:"block_when,omitempty"` // when the sink becomes restricted: "tainted" (default) or "tainted_and_sensitive"
+	OnBlock   string             `json:"on_block,omitempty"`   // what happens to a restricted call: "deny" (default) or "ask" (a human decides)
+	Args      map[string]ArgRule `json:"args,omitempty"`       // hard constraints on arguments
 }
 
-// Policy 是整份策略文件。
+// Policy is the whole policy file.
 type Policy struct {
-	Default string              `json:"default"` // 策略里没写的工具："allow" 或 "deny"
-	Tools   map[string]ToolRule `json:"tools"`
-	Pins    map[string]string   `json:"pins,omitempty"` // 工具名 -> 工具定义的 sha256，用来发现工具说明被篡改
+	Default string              `json:"default"`        // tools that are not listed: "allow" or "deny"
+	Tools   map[string]ToolRule `json:"tools"`          // tool name -> rule
+	Pins    map[string]string   `json:"pins,omitempty"` // tool name -> sha256 of the tool definition, to detect a changed description
+
+	// ServerRequests lists the requests a server may make of the client, such
+	// as "sampling/createMessage", "elicitation/create" or "roots/list". The
+	// default is none: a server that can ask the client's model to complete a
+	// prompt has a direct channel into the model that no tool rule covers.
+	ServerRequests []string `json:"server_requests,omitempty"`
+
+	regexps map[string]*regexp.Regexp // compiled by Validate
 }
 
+// LoadPolicy reads and validates a policy file.
 func LoadPolicy(path string) (*Policy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -46,65 +59,105 @@ func LoadPolicy(path string) (*Policy, error) {
 	}
 	var p Policy
 	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("策略文件格式错误: %w", err)
+		return nil, fmt.Errorf("policy file is not valid JSON: %w", err)
 	}
 	return &p, p.Validate()
 }
 
-// Validate 在启动时检查整份策略。写错的策略必须立刻报错，不能带着错误配置上线。
+// Validate checks the whole policy once, at start-up. A mistake in the policy
+// must stop the gateway from starting; it must not surface later as a call
+// that is silently allowed.
 func (p *Policy) Validate() error {
 	if p.Default != "allow" && p.Default != "deny" {
-		return fmt.Errorf(`策略文件的 default 必须是 "allow" 或 "deny"`)
+		return fmt.Errorf(`policy: "default" must be "allow" or "deny"`)
+	}
+	p.regexps = map[string]*regexp.Regexp{}
+	compile := func(tool, field, pattern string) error {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return fmt.Errorf("policy: tool %s: %s is not a valid regular expression: %w", tool, field, err)
+		}
+		p.regexps[pattern] = re
+		return nil
 	}
 	for name, rule := range p.Tools {
 		switch rule.BlockWhen {
 		case "", "tainted", "tainted_and_sensitive":
 		default:
-			return fmt.Errorf("工具 %s 的 block_when 无效: %q", name, rule.BlockWhen)
+			return fmt.Errorf("policy: tool %s: invalid block_when %q", name, rule.BlockWhen)
 		}
 		switch rule.OnBlock {
 		case "", "deny", "ask":
 		default:
-			return fmt.Errorf("工具 %s 的 on_block 无效: %q", name, rule.OnBlock)
+			return fmt.Errorf("policy: tool %s: invalid on_block %q", name, rule.OnBlock)
 		}
-		for arg, pat := range rule.SinkAllow {
-			if _, err := regexp.Compile(pat); err != nil {
-				return fmt.Errorf("工具 %s 的 sink_allow.%s 正则无效: %w", name, arg, err)
+		for arg, pattern := range rule.SinkAllow {
+			if err := compile(name, "sink_allow."+arg, pattern); err != nil {
+				return err
 			}
 		}
 		for arg, ar := range rule.Args {
-			if ar.Pattern != "" {
-				if _, err := regexp.Compile(ar.Pattern); err != nil {
-					return fmt.Errorf("工具 %s 的 args.%s 正则无效: %w", name, arg, err)
-				}
+			if ar.Pattern == "" {
+				continue
+			}
+			if err := compile(name, "args."+arg, ar.Pattern); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// Session 是一次会话的状态。一个网关进程对应一次会话。
-type Session struct {
-	Identity      string          // 当前用户是谁
-	Tainted       bool            // 是否读入过不可信内容
-	TaintedBy     string          // 第一次污染来自哪个工具
-	SensitiveRead bool            // 是否读过私密数据
-	BadPins       map[string]bool // 定义与登记不一致的工具
+// matches reports whether value matches pattern. Patterns are compiled once by
+// Validate. The fallback compiles on the spot so that a Policy built in code
+// without calling Validate behaves the same; a pattern that does not compile
+// matches nothing.
+func (p *Policy) matches(pattern, value string) bool {
+	if re, ok := p.regexps[pattern]; ok {
+		return re.MatchString(value)
+	}
+	re, err := regexp.Compile(pattern)
+	return err == nil && re.MatchString(value)
 }
 
-// Decision 是策略引擎的判定结果。Allow 和 Ask 都为 false 表示拒绝。
+// AllowsServerRequest reports whether the server may send this request to the
+// client. "ping" is always allowed: it carries no content.
+func (p *Policy) AllowsServerRequest(method string) bool {
+	if method == "ping" {
+		return true
+	}
+	for _, m := range p.ServerRequests {
+		if m == method {
+			return true
+		}
+	}
+	return false
+}
+
+// Session is the state of one session that the policy looks at.
+type Session struct {
+	Identity      string          // who the user is
+	Tainted       bool            // has untrusted content entered the session
+	TaintedBy     string          // what first tainted it (a tool name or an MCP method)
+	SensitiveRead bool            // has private data been read
+	BadPins       map[string]bool // tools whose definition does not match the pinned one
+}
+
+// Decision is the verdict of the policy engine. Allow and Ask both false means deny.
 type Decision struct {
 	Allow  bool
-	Ask    bool   // 策略本身不放行，但允许交给人确认
-	Rule   string // 命中的规则类别，写进审计日志
-	Reason string // 给人看的原因
+	Ask    bool   // the policy does not allow the call by itself, but a human may
+	Rule   string // which kind of rule decided; written to the audit log
+	Reason string // explanation for people
 }
 
 func deny(rule, format string, a ...any) Decision {
 	return Decision{Rule: rule, Reason: fmt.Sprintf(format, a...)}
 }
 
-// argString 把参数值转成字符串用于匹配。参数缺失时返回 ok=false。
+// argString returns an argument as a string for matching. ok is false when the
+// argument is missing. A value that is not a string is matched in its JSON
+// form, so an array or object can never pass a pattern written for a string.
 func argString(args map[string]any, key string) (string, bool) {
 	v, ok := args[key]
 	if !ok {
@@ -117,46 +170,48 @@ func argString(args map[string]any, key string) (string, bool) {
 	return string(b), true
 }
 
-// Decide 是核心：按固定顺序检查，任何一步不通过就不放行。
+// Decide is the core. The checks run in a fixed order and the first one that
+// fails decides.
 func (p *Policy) Decide(s *Session, tool string, args map[string]any) Decision {
-	// 1. 工具定义被篡改过
+	// 1. The tool's definition was changed after it was pinned.
 	if s.BadPins[tool] {
-		return deny("pin", "工具 %s 的定义与登记的不一致", tool)
+		return deny("pin", "the definition of tool %s does not match the pinned one", tool)
 	}
 
-	// 2. 策略里没有这个工具
+	// 2. The tool is not in the policy.
 	rule, known := p.Tools[tool]
 	if !known {
 		if p.Default == "allow" {
 			return Decision{Allow: true, Rule: "default"}
 		}
-		return deny("default", "工具 %s 不在策略中，默认拒绝", tool)
+		return deny("default", "tool %s is not in the policy and the default is deny", tool)
 	}
 
-	// 3. 工具被整体禁用
+	// 3. The tool is switched off.
 	if !rule.Allow {
-		return deny("tool", "工具 %s 被策略禁用", tool)
+		return deny("tool", "tool %s is disabled by the policy", tool)
 	}
 
-	// 4. 参数硬约束（按参数名排序，保证每次给出的原因一致）
+	// 4. Hard constraints on arguments, in name order so the reported reason is stable.
 	for _, name := range sortedKeys(rule.Args) {
 		ar := rule.Args[name]
 		val, ok := argString(args, name)
 		if !ok {
-			return deny("args", "缺少受约束的参数 %s", name)
+			return deny("args", "constrained argument %s is missing", name)
 		}
 		if ar.EqualsIdentity && val != s.Identity {
-			return deny("identity", "参数 %s=%q 与当前用户 %q 不一致", name, val, s.Identity)
+			return deny("identity", "argument %s=%q is not the current user %q", name, val, s.Identity)
 		}
-		if ar.Pattern != "" && !regexp.MustCompile(ar.Pattern).MatchString(val) {
-			return deny("args", "参数 %s=%q 不符合策略", name, val)
+		if ar.Pattern != "" && !p.matches(ar.Pattern, val) {
+			return deny("args", "argument %s=%q is not allowed by the policy", name, val)
 		}
 	}
 
-	// 5. 出口规则：会话状态达到条件后，高危出口只自动放行白名单内的目标
-	if rule.Sink && p.sinkRestricted(rule, s) {
-		if why, ok := sinkTargetAllowed(rule, args); !ok {
-			d := deny("taint", "%s；%s %s", p.stateText(rule, s), tool, why)
+	// 5. Sink rule: once the session state meets the condition, a sink only
+	//    reaches allowlisted destinations without a human.
+	if rule.Sink && sinkRestricted(rule, s) {
+		if why, ok := p.sinkTargetAllowed(rule, args); !ok {
+			d := deny("taint", "%s; %s %s", stateText(rule, s), tool, why)
 			d.Ask = rule.OnBlock == "ask"
 			return d
 		}
@@ -165,53 +220,57 @@ func (p *Policy) Decide(s *Session, tool string, args map[string]any) Decision {
 	return Decision{Allow: true, Rule: "allow"}
 }
 
-// sinkRestricted 判断这个出口当前是否处于受限状态。
-//   - "tainted"（默认）：读过不可信内容就受限。适合"动作本身就有危害"的出口，比如代用户发邮件。
-//   - "tainted_and_sensitive"：读过不可信内容并且读过私密数据才受限。
-//     这时"私密数据 + 不可信内容 + 对外出口"三个条件凑齐，数据才有被带走的可能。
-func (p *Policy) sinkRestricted(rule ToolRule, s *Session) bool {
+// sinkRestricted reports whether the sink is restricted in the current state.
+//   - "tainted" (default): restricted once untrusted content has been read.
+//     For sinks whose action is harmful in itself, such as sending email as the user.
+//   - "tainted_and_sensitive": restricted once untrusted content AND private
+//     data have been read. Only then are all three ingredients of data theft
+//     present: private data, untrusted instructions, and a way out.
+func sinkRestricted(rule ToolRule, s *Session) bool {
 	if rule.BlockWhen == "tainted_and_sensitive" {
 		return s.Tainted && s.SensitiveRead
 	}
 	return s.Tainted
 }
 
-func (p *Policy) stateText(rule ToolRule, s *Session) string {
+func stateText(rule ToolRule, s *Session) string {
 	if rule.BlockWhen == "tainted_and_sensitive" {
-		return fmt.Sprintf("会话已读入不可信内容（来自 %s）并读过私密数据", s.TaintedBy)
+		return fmt.Sprintf("the session has read untrusted content (from %s) and private data", s.TaintedBy)
 	}
-	return fmt.Sprintf("会话已读入不可信内容（来自 %s）", s.TaintedBy)
+	return fmt.Sprintf("the session has read untrusted content (from %s)", s.TaintedBy)
 }
 
-// sinkTargetAllowed 检查出口的目标是否在白名单内。没配白名单等于没有任何目标可自动放行。
-func sinkTargetAllowed(rule ToolRule, args map[string]any) (string, bool) {
+// sinkTargetAllowed checks the destination of a restricted sink against the
+// allowlist. No allowlist means no destination is allowed automatically.
+func (p *Policy) sinkTargetAllowed(rule ToolRule, args map[string]any) (string, bool) {
 	if len(rule.SinkAllow) == 0 {
-		return "没有可自动放行的目标", false
+		return "has no destination that is allowed automatically", false
 	}
 	for _, name := range sortedKeys(rule.SinkAllow) {
 		val, ok := argString(args, name)
-		if !ok || !regexp.MustCompile(rule.SinkAllow[name]).MatchString(val) {
-			return fmt.Sprintf("的 %s=%q 不在白名单内", name, truncate(val, 80)), false
+		if !ok || !p.matches(rule.SinkAllow[name], val) {
+			return fmt.Sprintf("has %s=%q, which is not on the allowlist", name, truncate(val, 80)), false
 		}
 	}
 	return "", true
 }
 
-// MarksTaint 报告某个工具的返回值是否不可信。
+// MarksTaint reports whether the output of a tool is untrusted.
 func (p *Policy) MarksTaint(tool string) bool { return p.Tools[tool].Taints }
 
-// MarksSensitive 报告某个工具的返回值是否是私密数据。
+// MarksSensitive reports whether the output of a tool is private data.
 func (p *Policy) MarksSensitive(tool string) bool { return p.Tools[tool].Sensitive }
 
-// PinOf 计算一个工具定义的指纹。定义里任何一个字变了，指纹就变。
+// PinOf returns the fingerprint of a tool definition. Changing any character
+// of the definition changes the fingerprint.
 func PinOf(toolDef json.RawMessage) string {
-	// 先解析再序列化，消除空格和键顺序的差异
+	// Decode and re-encode so that whitespace and key order do not matter.
 	var v any
 	if err := json.Unmarshal(toolDef, &v); err != nil {
 		sum := sha256.Sum256(toolDef)
 		return hex.EncodeToString(sum[:])
 	}
-	canonical, _ := json.Marshal(v) // encoding/json 会按键名排序输出 map
+	canonical, _ := json.Marshal(v) // encoding/json writes map keys in sorted order
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
 }
