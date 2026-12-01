@@ -372,7 +372,8 @@ func (in *Inspector) markTainted(c *Conn, source string) {
 
 // checkPins compares every tool in a tools/list answer with its pin and
 // removes the tools that do not match, so the agent never reads a changed
-// description. Without pins in the policy it does nothing. A list the gateway
+// description. The tools that match are passed on in the form that was
+// compared. Without pins in the policy it does nothing. A list the gateway
 // cannot read is replaced by an empty one.
 func (in *Inspector) checkPins(c *Conn, msg *message) {
 	if len(in.Policy.Pins) == 0 {
@@ -404,7 +405,7 @@ func (in *Inspector) checkPins(c *Conn, msg *message) {
 			continue
 		}
 		want, pinned := in.Policy.Pins[name]
-		got := PinOf(t)
+		canonical, got := canonicalTool(t)
 		if !pinned || want != got {
 			c.mu.Lock()
 			c.state.BadPins[name] = true
@@ -412,7 +413,7 @@ func (in *Inspector) checkPins(c *Conn, msg *message) {
 			in.logFor(c, map[string]any{"event": "pin_mismatch", "tool": name, "want": want, "got": got})
 			continue // the agent does not get to see this definition
 		}
-		kept = append(kept, t)
+		kept = append(kept, canonical) // the form the fingerprint was taken over
 	}
 	result["tools"] = encode(kept)
 	msg.members["result"] = encode(result)

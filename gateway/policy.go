@@ -9,6 +9,7 @@ package main
 // outcome does not depend on whether the model was fooled.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -58,8 +59,10 @@ func LoadPolicy(path string) (*Policy, error) {
 		return nil, err
 	}
 	var p Policy
-	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("policy file is not valid JSON: %w", err)
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields() // a misspelled field would otherwise be a rule that silently does not exist
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("policy file: %w", err)
 	}
 	return &p, p.Validate()
 }
@@ -261,18 +264,28 @@ func (p *Policy) MarksTaint(tool string) bool { return p.Tools[tool].Taints }
 // MarksSensitive reports whether the output of a tool is private data.
 func (p *Policy) MarksSensitive(tool string) bool { return p.Tools[tool].Sensitive }
 
-// PinOf returns the fingerprint of a tool definition. Changing any character
-// of the definition changes the fingerprint.
+// PinOf returns the fingerprint of a tool definition. Whitespace and the order
+// of members do not matter; any other change gives another fingerprint.
 func PinOf(toolDef json.RawMessage) string {
-	// Decode and re-encode so that whitespace and key order do not matter.
+	_, pin := canonicalTool(toolDef)
+	return pin
+}
+
+// canonicalTool returns a tool definition in the form its fingerprint is taken
+// over, and the fingerprint. In that form member names are sorted, each name
+// occurs once, and numbers are kept as written. The gateway passes on this
+// form, not the bytes it received, so the definition the agent reads is the
+// one that was compared with the pin.
+func canonicalTool(toolDef json.RawMessage) ([]byte, string) {
+	dec := json.NewDecoder(bytes.NewReader(toolDef))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(toolDef, &v); err != nil {
-		sum := sha256.Sum256(toolDef)
-		return hex.EncodeToString(sum[:])
+	canonical := []byte(toolDef)
+	if err := dec.Decode(&v); err == nil {
+		canonical, _ = json.Marshal(v) // encoding/json writes map keys in sorted order
 	}
-	canonical, _ := json.Marshal(v) // encoding/json writes map keys in sorted order
 	sum := sha256.Sum256(canonical)
-	return hex.EncodeToString(sum[:])
+	return canonical, hex.EncodeToString(sum[:])
 }
 
 func truncate(s string, n int) string {

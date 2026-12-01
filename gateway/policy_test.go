@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -16,6 +18,8 @@ func testPolicy() *Policy {
 				SinkAllow: map[string]string{"url": `^https://([a-z0-9-]+\.)*mycompany\.com(/|$)`}},
 			"get_user_profile": {Allow: true, Sensitive: true,
 				Args: map[string]ArgRule{"user_id": {EqualsIdentity: true}}},
+			"read_ticket": {Allow: true,
+				Args: map[string]ArgRule{"id": {Pattern: `^T-[0-9]{1,6}$`}}},
 			"wire_money": {Allow: true, Sink: true},
 			"delete_all": {Allow: false},
 		},
@@ -59,6 +63,9 @@ func TestDecide(t *testing.T) {
 		{"reading someone else's profile is denied", session(false, false), "get_user_profile", map[string]any{"user_id": "u_bob"}, false, false, "identity"},
 		{"a missing constrained argument is denied", session(false, false), "get_user_profile", map[string]any{}, false, false, "args"},
 		{"an array cannot pass an identity check", session(false, false), "get_user_profile", map[string]any{"user_id": []any{"u_alice"}}, false, false, "identity"},
+		{"an argument that matches its pattern is allowed", session(false, false), "read_ticket", map[string]any{"id": "T-42"}, true, false, "allow"},
+		{"an argument that does not match its pattern is denied", session(false, false), "read_ticket", map[string]any{"id": "T-42/../../etc"}, false, false, "args"},
+		{"an object cannot pass a pattern written for text", session(false, false), "read_ticket", map[string]any{"id": map[string]any{"x": "T-42"}}, false, false, "args"},
 
 		// Sink restricted once untrusted content was read (send_email); a restricted call goes to a human.
 		{"external mail is allowed before taint", session(false, false), "send_email", map[string]any{"to": "a@evil.example"}, true, false, "allow"},
@@ -104,6 +111,30 @@ func TestValidateRejectsBadPolicy(t *testing.T) {
 	}
 }
 
+func TestLoadPolicyRejectsWhatItDoesNotUnderstand(t *testing.T) {
+	load := func(text string) error {
+		path := filepath.Join(t.TempDir(), "policy.json")
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadPolicy(path)
+		return err
+	}
+	if err := load(`{"default":"deny","tools":{"send_email":{"allow":true,"sink":true,"block_when":"tainted"}}}`); err != nil {
+		t.Fatalf("a correct policy was refused: %v", err)
+	}
+	for name, text := range map[string]string{
+		"a misspelled rule":      `{"default":"deny","tools":{"send_email":{"allow":true,"sinks":true}}}`,
+		"a misspelled top level": `{"default":"deny","tool":{}}`,
+		"not JSON":               `default: deny`,
+		"a bad pattern":          `{"default":"deny","tools":{"t":{"allow":true,"args":{"a":{"pattern":"["}}}}}`,
+	} {
+		if load(text) == nil {
+			t.Errorf("%s: the policy was accepted", name)
+		}
+	}
+}
+
 func TestPinIgnoresFormattingButNotContent(t *testing.T) {
 	a := json.RawMessage(`{"name":"t","description":"Look up the weather"}`)
 	b := json.RawMessage(`{ "description": "Look up the weather",  "name": "t" }`)
@@ -113,6 +144,15 @@ func TestPinIgnoresFormattingButNotContent(t *testing.T) {
 	}
 	if PinOf(a) == PinOf(c) {
 		t.Error("a changed description must change the fingerprint")
+	}
+}
+
+func TestPinKeepsNumbersAsWritten(t *testing.T) {
+	// Read as floating-point numbers these two would be equal.
+	a := PinOf(json.RawMessage(`{"name":"t","inputSchema":{"properties":{"n":{"maximum":9007199254740993}}}}`))
+	b := PinOf(json.RawMessage(`{"name":"t","inputSchema":{"properties":{"n":{"maximum":9007199254740992}}}}`))
+	if a == b {
+		t.Error("two definitions with different numbers have the same fingerprint")
 	}
 }
 
