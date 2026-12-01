@@ -1,0 +1,11 @@
+# Keep LF line endings on every platform. The evaluation compares tool
+# definitions byte for byte (the pins in policy.json), and the Chinese text in
+# lab/ must stay UTF-8.
+* text=auto eol=lf
+*.json text eol=lf
+*.py   text eol=lf
+*.go   text eol=lf
+*.md   text eol=lf
+
+# Saved evaluation results are kept byte for byte as they were written.
+docs/results/** -text

@@ -1,4 +1,9 @@
+# The key for the real-model run. Never commit it.
 .env
-bin/
-results/
+
+# Build output and the files each evaluation run writes.
+/bin/
+/results/
+
 __pycache__/
+*.pyc
