@@ -34,7 +34,7 @@ M = [
  ("http.go", "exchanges share their pending requests",
   "c := base.Exchange() //", "c := base //"),
  ("http.go", "Mcp-Method copied from the client",
-  'req.Header.Set("Mcp-Method", msg.method)', 'req.Header.Set("Mcp-Method", from.Get("Mcp-Method"))'),
+  'req.Header.Set("Mcp-Method", encodeHeaderValue(msg.method))', 'req.Header.Set("Mcp-Method", from.Get("Mcp-Method"))'),
  ("http.go", "Mcp-Name copied from the client",
   'req.Header.Set("Mcp-Name", encodeHeaderValue(name))', 'req.Header.Set("Mcp-Name", from.Get("Mcp-Name")+name[:0])'),
  ("http.go", "Mcp-Name not encoded",

@@ -327,7 +327,7 @@ func (g *httpGateway) send(ctx context.Context, method string, from http.Header,
 	// it can route without reading the body. Whoever acts on these headers
 	// must see what the gateway checked: they are written from the message.
 	if msg != nil && msg.method != "" && from.Get("Mcp-Method") != "" {
-		req.Header.Set("Mcp-Method", msg.method)
+		req.Header.Set("Mcp-Method", encodeHeaderValue(msg.method))
 		if name, ok := routedName(msg); ok {
 			req.Header.Set("Mcp-Name", encodeHeaderValue(name))
 		}
