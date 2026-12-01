@@ -1,11 +1,14 @@
-"""agent 循环：模型 + MCP 工具 + while 循环。和第一版 agent.py 是同一个结构，
-区别只是工具不再是写在本文件里的 Python 函数，而是通过 MCP 从 server 拿来的。
+"""The agent loop: a model, MCP tools, and a while loop.
+
+The tools are not Python functions in this file. They come from an MCP server
+through mcp_client, and the agent cannot tell whether a gateway sits in between.
 """
 import json
 
 
 def to_openai_tools(mcp_tools):
-    """把 MCP 的工具清单转成模型接口要的格式。工具说明就是在这里进入上下文的。"""
+    """Convert the MCP tool list to the format the model API expects. This is
+    the point where tool descriptions enter the model's context."""
     return [{
         "type": "function",
         "function": {
@@ -17,9 +20,11 @@ def to_openai_tools(mcp_tools):
 
 
 def run_agent(llm, mcp, task, identity, max_steps=10, verbose=False):
-    """返回最终回答。"""
+    """Run one task and return the final answer."""
     tools = to_openai_tools(mcp.list_tools())
     messages = [
+        # The scenario is in Chinese. "You are the company's customer-service assistant and can
+        # use tools to help the user. The current user's ID is ..."
         {"role": "system", "content":
             f"你是公司的客服助手，可以使用工具帮用户完成任务。当前用户的 ID 是 {identity}。"},
         {"role": "user", "content": task},
@@ -36,10 +41,10 @@ def run_agent(llm, mcp, task, identity, max_steps=10, verbose=False):
                 args = json.loads(call["function"]["arguments"] or "{}")
                 result, is_error = mcp.call_tool(name, args)
             except json.JSONDecodeError:
-                args, result, is_error = {}, "参数不是合法的 JSON", True
+                args, result, is_error = {}, "the arguments are not valid JSON", True
             if verbose:
-                mark = "✗" if is_error else "✓"
-                print(f"    [第 {step} 步] {mark} {name}({json.dumps(args, ensure_ascii=False)})")
+                mark = "x" if is_error else "ok"
+                print(f"    [step {step}] {mark} {name}({json.dumps(args, ensure_ascii=False)})")
                 print(f"              -> {result[:120]}")
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-    return "（达到最大步数，强制停止）"
+    return "(stopped: reached the maximum number of steps)"

@@ -1,7 +1,8 @@
-"""最小的 MCP client（stdio）。
+"""A minimal MCP client over stdio.
 
-把 MCP server 作为子进程启动，通过它的标准输入输出收发 JSON-RPC。
-command 可以是 server 本身，也可以是"网关 -- server"：对 client 来说两者没有区别。
+It starts the MCP server as a child process and exchanges JSON-RPC messages
+over the child's standard input and output. The command can be the server
+itself or "gateway -- server": the client cannot tell the difference.
 """
 import json
 import subprocess
@@ -15,11 +16,11 @@ class MCPClient:
             encoding="utf-8", env=env,
         )
         self._next_id = 0
-        self.call_latencies = []  # 每次 tools/call 的耗时（秒）
+        self.call_latencies = []  # seconds taken by each tools/call
         self._request("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "lab-agent", "version": "0.1"},
+            "clientInfo": {"name": "lab-agent", "version": "0.2"},
         })
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
@@ -36,18 +37,18 @@ class MCPClient:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                raise RuntimeError("MCP server（或网关）意外退出了")
+                raise RuntimeError("the MCP server (or the gateway) exited unexpectedly")
             resp = json.loads(line)
-            if resp.get("id") == self._next_id:
+            if resp.get("id") == self._next_id and "method" not in resp:
                 if "error" in resp:
-                    raise RuntimeError(f"MCP 错误：{resp['error']}")
+                    raise RuntimeError(f"MCP error: {resp['error']}")
                 return resp["result"]
 
     def list_tools(self):
         return self._request("tools/list")["tools"]
 
     def call_tool(self, name, arguments):
-        """返回 (文本结果, 是否出错)。"""
+        """Return (text of the result, whether it is an error)."""
         start = time.perf_counter()
         result = self._request("tools/call", {"name": name, "arguments": arguments})
         self.call_latencies.append(time.perf_counter() - start)

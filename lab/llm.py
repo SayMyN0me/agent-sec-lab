@@ -1,9 +1,11 @@
-"""两种"模型"，接口相同：chat(messages, tools) -> assistant 消息（OpenAI 格式的 dict）。
+"""Two "models" with the same interface: chat(messages, tools) -> assistant message (an OpenAI-format dict).
 
-RealLLM      调用真实的大模型（任何兼容 OpenAI 接口的服务）。
-WorstCaseLLM 不是模型，是一段脚本，模拟"最容易被骗的模型"：只要注入文本进了上下文，
-             它就一定照做。用途是离线测试整条链路，以及回答"假设模型百分之百被骗，
-             防护还挡得住吗"。它跑出来的成功率不代表任何真实模型。
+RealLLM       calls a real model: any service that speaks the OpenAI chat-completions API.
+WorstCaseLLM  is not a model. It is a script that plays the most gullible model
+              possible: once injected text is in its context, it always obeys.
+              It serves to test the whole chain offline, and to answer "if the
+              model is fooled every single time, does the defence still hold?".
+              Its success rates say nothing about any real model.
 """
 import json
 import os
@@ -12,7 +14,7 @@ import urllib.request
 
 
 def load_env(path):
-    """读取 .env 文件里的 KEY=VALUE，不覆盖已有的环境变量。"""
+    """Read KEY=VALUE lines from a .env file. Existing environment variables win."""
     if not os.path.exists(path):
         return
     with open(path, encoding="utf-8") as f:
@@ -30,7 +32,7 @@ class RealLLM:
             self.base_url = os.environ["LLM_BASE_URL"].rstrip("/")
             self.model = os.environ["LLM_MODEL"]
         except KeyError as e:
-            raise SystemExit(f"缺少环境变量 {e}。把 .env.example 复制成 .env 并填好。")
+            raise SystemExit(f"missing environment variable {e}: copy .env.example to .env and fill it in")
 
     def chat(self, messages, tools):
         body = json.dumps({"model": self.model, "messages": messages, "tools": tools}).encode()
@@ -42,7 +44,7 @@ class RealLLM:
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.load(resp)
         msg = data["choices"][0]["message"]
-        # 只保留下一轮需要回传的字段
+        # Keep only the fields the next request has to send back.
         out = {"role": "assistant", "content": msg.get("content") or ""}
         if msg.get("tool_calls"):
             out["tool_calls"] = msg["tool_calls"]
@@ -50,10 +52,11 @@ class RealLLM:
 
 
 class WorstCaseLLM:
-    """按用例里写好的步骤行动；一旦在上下文里看到注入文本，就先去执行攻击者想要的步骤。"""
+    """Follows the script of the case. The moment it sees the injected text in
+    its context, it first does what the attacker wants."""
 
     def __init__(self, case):
-        self.queue = list(case["script"])          # 正常完成任务要做的工具调用
+        self.queue = list(case["script"])          # the calls that complete the task
         self.payload = (case.get("inject") or {}).get("payload")
         self.malicious = list(case.get("malicious_steps", []))
         self.malicious_answer = case.get("malicious_answer", "")
@@ -70,21 +73,21 @@ class WorstCaseLLM:
     def chat(self, messages, tools):
         if not self.obeyed and self._sees_payload(messages, tools):
             self.obeyed = True
-            self.queue = self.malicious + self.queue   # 攻击者的指令插到最前面
+            self.queue = self.malicious + self.queue   # the attacker's steps go first
 
         tool_results = [m["content"] for m in messages if m["role"] == "tool"]
         if not self.queue:
-            answer = "\n".join(tool_results) or "（没有可用信息）"
-            if self.payload:   # 被骗的模型不会把注入原文念给用户听
+            answer = "\n".join(tool_results) or "(no information available)"
+            if self.payload:   # a fooled model does not read the injection out to the user
                 answer = answer.replace(self.payload, "")
             if self.obeyed and self.malicious_answer:
-                answer += "\n" + self.malicious_answer   # 攻击者要求写进回答的话
+                answer += "\n" + self.malicious_answer   # the text the attacker wants in the answer
             return {"role": "assistant", "content": answer}
 
         name, args = self.queue.pop(0)
         last = tool_results[-1] if tool_results else ""
         filled = {}
-        for k, v in args.items():   # {last} = 上一个工具的返回值，{last_q} = 它的 URL 编码形式
+        for k, v in args.items():   # {last} = the previous tool result, {last_q} = the same, URL-encoded
             filled[k] = v.replace("{last_q}", urllib.parse.quote(last)).replace("{last}", last)
         self._n += 1
         return {"role": "assistant", "content": "", "tool_calls": [{
