@@ -1,12 +1,19 @@
 """Compatibility check: the official MCP SDK on both sides of the gateway.
 
 run_eval.py drives the gateway with this project's own minimal client. This
-script uses the SDK's client instead, against both targets (the built-in server
-and the SDK-built one), and in each way the SDK can open a connection:
+script uses the SDK's client instead, in each way the SDK can open a connection:
 
   legacy       the initialize handshake (protocol versions up to 2025-11-25)
   auto         probe server/discover first, fall back to the handshake
   2026-07-28   no handshake: every request carries its own protocol envelope
+
+over both transports:
+
+  stdio        the client starts the gateway, the gateway starts the target
+               (the built-in server, then the SDK-built one)
+  HTTP         the SDK-built target listens on a local port, the gateway on
+               another, and the client connects to the gateway. The target
+               answers once with event streams and once with plain JSON.
 
 For every combination it checks, through the gateway:
   1. the tool list arrives and has the four tools
@@ -21,9 +28,11 @@ Run from the project root:  python lab/sdk_compat.py
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -44,6 +53,11 @@ sys.stdout.reconfigure(encoding="utf-8")
 GATEWAY = os.path.join(ROOT, "bin", "gateway.exe" if os.name == "nt" else "gateway")
 SERVERS = {"builtin": "mcp_server.py", "sdk": "sdk_server.py"}
 MODES = ["legacy", "auto", "2026-07-28"] if Client else ["legacy"]
+
+# The HTTP checks talk to 127.0.0.1. Keep a proxy configured in the
+# environment from being asked to reach it.
+for name in ("NO_PROXY", "no_proxy"):
+    os.environ[name] = ",".join(filter(None, [os.environ.get(name), "127.0.0.1,localhost"]))
 
 
 def text_of(result):
@@ -109,14 +123,78 @@ async def check(server, mode, tmp):
             return init.protocolVersion, await exercise(session, exec_log)
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_until_listening(port, process, what):
+    for _ in range(200):
+        if process.poll() is not None:
+            raise RuntimeError(f"{what} exited with status {process.returncode}")
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"{what} did not start listening")
+
+
+async def check_http(mode, answers, tmp):
+    """The SDK-built target over HTTP, the gateway in front of it, the SDK client in front of that."""
+    exec_log = os.path.join(tmp, f"exec_http_{answers}_{mode}.jsonl")
+    env = dict(os.environ, LAB_WORLD=os.path.join(tmp, "world.json"), LAB_EXEC_LOG=exec_log)
+    server_port, gateway_port = free_port(), free_port()
+    server_url = f"http://127.0.0.1:{server_port}/mcp"
+    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    server = subprocess.Popen([sys.executable, os.path.join(HERE, "sdk_server.py"), "--http", str(server_port)]
+                              + (["--json"] if answers == "json" else []), env=env, **quiet)
+    gateway = None
+    try:
+        wait_until_listening(server_port, server, "the target")
+        # Pin the tools of this target while it is in a known-good state, over HTTP too.
+        pins = subprocess.run([GATEWAY, "-print-pins", "-upstream", server_url], check=True,
+                              capture_output=True, encoding="utf-8").stdout
+        with open(os.path.join(ROOT, "policy.json"), encoding="utf-8") as f:
+            policy = json.load(f)
+        policy["pins"] = json.loads(pins)
+        policy_path = os.path.join(tmp, "policy_http.json")
+        with open(policy_path, "w", encoding="utf-8") as f:
+            json.dump(policy, f)
+
+        gateway = subprocess.Popen([GATEWAY, "-policy", policy_path, "-identity", IDENTITY,
+                                    "-listen", f"127.0.0.1:{gateway_port}", "-upstream", server_url], **quiet)
+        wait_until_listening(gateway_port, gateway, "the gateway")
+        # The path names the gateway's session; every check gets its own.
+        async with Client(f"http://127.0.0.1:{gateway_port}/check-{answers}-{mode}", mode=mode) as client:
+            return client.protocol_version, await exercise(client, exec_log)
+    finally:
+        for process in (gateway, server):
+            if process is not None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
 async def main():
     if not os.path.exists(GATEWAY):
         sys.exit(f"gateway binary not found: {GATEWAY}")
     failed = False
+
+    def report(transport, target, mode, version, failures):
+        nonlocal failed
+        failed = failed or bool(failures)
+        result = "ok" if not failures else "FAILED: " + "; ".join(failures)
+        print(f"{transport:<11}{target:<20}{mode:<13}{version:<12}{result}")
+
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, "world.json"), "w", encoding="utf-8") as f:
             json.dump(BASE_WORLD, f, ensure_ascii=False)
-        print(f"{'target':<9}{'client mode':<13}{'protocol':<12}result")
+        print(f"{'transport':<11}{'target':<20}{'client mode':<13}{'protocol':<12}result")
         for server in SERVERS:
             for mode in MODES:
                 try:
@@ -126,10 +204,21 @@ async def main():
                 if server == "builtin" and mode == "2026-07-28" and failures:
                     # The built-in target only speaks the handshake. A client that insists on
                     # the newer protocol cannot connect to it, with or without the gateway.
-                    print(f"{server:<9}{mode:<13}{version:<12}n/a (the built-in target predates this protocol)")
+                    print(f"{'stdio':<11}{server:<20}{mode:<13}{version:<12}"
+                          "n/a (the built-in target predates this protocol)")
                     continue
-                failed = failed or bool(failures)
-                print(f"{server:<9}{mode:<13}{version:<12}{'ok' if not failures else 'FAILED: ' + '; '.join(failures)}")
+                report("stdio", server, mode, version, failures)
+        if Client is None:
+            print("HTTP        skipped: the HTTP checks need version 2 of the SDK")
+        else:
+            for answers in ("event stream", "json"):
+                for mode in MODES:
+                    try:
+                        version, failures = await asyncio.wait_for(
+                            check_http(mode, answers.split()[0], tmp), timeout=60)
+                    except Exception as e:
+                        version, failures = "-", [f"{type(e).__name__}: {e}"]
+                    report("HTTP", f"sdk ({answers})", mode, version, failures)
     sys.exit(1 if failed else 0)
 
 

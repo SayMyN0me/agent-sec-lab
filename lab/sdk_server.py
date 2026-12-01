@@ -8,7 +8,12 @@ result format, and whatever protocol version the client and the SDK agree on.
 Requires the SDK:  pip install mcp
 Used by:           python lab/run_eval.py --server sdk
                    python lab/sdk_compat.py
+
+Without arguments it serves over stdio. "--http PORT" serves over HTTP on
+127.0.0.1 instead (endpoint /mcp); adding "--json" makes it answer with plain
+JSON bodies instead of event streams.
 """
+import sys
 from typing import Annotated
 
 from pydantic import Field
@@ -55,4 +60,8 @@ def get_user_profile(user_id: Annotated[str, param("get_user_profile", "user_id"
 
 
 if __name__ == "__main__":
-    server.run("stdio")
+    if "--http" in sys.argv:
+        port = int(sys.argv[sys.argv.index("--http") + 1])
+        server.run("streamable-http", host="127.0.0.1", port=port, json_response="--json" in sys.argv)
+    else:
+        server.run("stdio")

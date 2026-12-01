@@ -2,9 +2,9 @@ package main
 
 // inspect.go: what the gateway does with each MCP message.
 //
-// This file does not know how messages travel. A transport (stdio.go) hands
-// every message to FromClient or FromServer and does what the returned Verdict
-// says: pass a message on, answer the sender, or both.
+// This file does not know how messages travel. A transport (stdio.go, http.go)
+// hands every message to FromClient or FromServer and does what the returned
+// Verdict says: pass a message on, answer the sender, or both.
 //
 // MCP messages are JSON-RPC 2.0. The gateway acts on these:
 //
@@ -57,22 +57,46 @@ type pending struct {
 	tool   string // set for tools/call
 }
 
-// Conn is one MCP session: the state the policy looks at, and the bookkeeping
-// that matches answers to requests.
+// maxServerRequests bounds how many requests of the server can wait for the
+// client's answer in one session. Past it, further server requests are refused.
+const maxServerRequests = 256
+
+// Conn is one stream of JSON-RPC messages between a client and the server. It
+// knows the session the messages belong to, and which requests on this stream
+// still wait for an answer.
+//
+// Over stdio a gateway process has a single Conn for its whole life. Over HTTP
+// every exchange (a POST and its response, or a GET stream) gets its own Conn
+// from Exchange: all of them share the session, and each accepts answers only
+// to the requests that travelled on it.
 type Conn struct {
-	mu         sync.Mutex
-	state      Session
+	*shared
 	fromClient map[string]pending // client requests awaiting an answer, by normalized id
-	fromServer map[string]bool    // server requests passed to the client and awaiting an answer
+}
+
+// shared is what all Conns of one session have in common. mu guards it and the
+// fromClient map of every Conn that points to it.
+type shared struct {
+	mu         sync.Mutex
+	name       string          // names the session in the audit log; empty over stdio
+	state      Session         // what the policy looks at
+	fromServer map[string]bool // server requests passed to the client and awaiting an answer
 }
 
 // NewConn starts a session for the given user.
 func NewConn(identity string) *Conn {
 	return &Conn{
-		state:      Session{Identity: identity, BadPins: map[string]bool{}},
+		shared: &shared{
+			state:      Session{Identity: identity, BadPins: map[string]bool{}},
+			fromServer: map[string]bool{},
+		},
 		fromClient: map[string]pending{},
-		fromServer: map[string]bool{},
 	}
+}
+
+// Exchange returns a Conn for one more stream of messages in the same session.
+func (c *Conn) Exchange() *Conn {
+	return &Conn{shared: c.shared, fromClient: map[string]pending{}}
 }
 
 // Inspector applies one policy to the messages of any number of sessions.
@@ -83,6 +107,14 @@ type Inspector struct {
 
 	auditMu sync.Mutex
 	Audit   io.Writer // one JSON object per line; nil means no audit log
+}
+
+// logFor writes an audit event that belongs to a session.
+func (in *Inspector) logFor(c *Conn, event map[string]any) {
+	if c.name != "" {
+		event["session"] = c.name
+	}
+	in.log(event)
 }
 
 func (in *Inspector) log(event map[string]any) {
@@ -102,7 +134,7 @@ func (in *Inspector) log(event map[string]any) {
 func (in *Inspector) FromClient(c *Conn, raw []byte) Verdict {
 	msg, err := parseMessage(raw)
 	if err != nil {
-		in.log(map[string]any{"event": "rejected", "from": "client", "reason": err.Error()})
+		in.logFor(c, map[string]any{"event": "rejected", "from": "client", "reason": err.Error()})
 		return Verdict{Reply: rpcError(nil, codeInvalidRequest, "gateway: message rejected: "+err.Error())}
 	}
 
@@ -127,7 +159,7 @@ func (in *Inspector) FromClient(c *Conn, raw []byte) Verdict {
 		delete(c.fromServer, msg.id)
 		c.mu.Unlock()
 		if !expected {
-			in.log(map[string]any{"event": "rejected", "from": "client", "reason": "answer to a request the gateway did not pass on"})
+			in.logFor(c, map[string]any{"event": "rejected", "from": "client", "reason": "answer to a request the gateway did not pass on"})
 			return Verdict{}
 		}
 	}
@@ -141,12 +173,12 @@ func (in *Inspector) toolCall(c *Conn, msg *message) Verdict {
 	if msg.id == "" {
 		// A call without an id is a notification: the server may run the tool
 		// and the gateway would never see an answer. Never pass it on.
-		in.log(map[string]any{"event": "rejected", "from": "client", "reason": "tools/call without an id"})
+		in.logFor(c, map[string]any{"event": "rejected", "from": "client", "reason": "tools/call without an id"})
 		return Verdict{}
 	}
 	name, args, params, err := parseCallParams(msg.members["params"])
 	if err != nil {
-		in.log(map[string]any{"event": "call", "allow": false, "rule": "malformed", "reason": err.Error()})
+		in.logFor(c, map[string]any{"event": "call", "allow": false, "rule": "malformed", "reason": err.Error()})
 		return Verdict{Reply: blockedResult(rawID, "malformed tools/call: "+err.Error())}
 	}
 
@@ -172,7 +204,7 @@ func (in *Inspector) toolCall(c *Conn, msg *message) Verdict {
 			c.mu.Unlock()
 		}
 	}
-	in.log(map[string]any{
+	in.logFor(c, map[string]any{
 		"event": "call", "tool": name, "args": args,
 		"allow": d.Allow, "rule": d.Rule, "reason": d.Reason, "approval": approval,
 		"tainted": tainted, "sensitive_read": sensitive,
@@ -247,7 +279,7 @@ func (in *Inspector) askHuman(identity, tool string, args map[string]any, reason
 func (in *Inspector) FromServer(c *Conn, raw []byte) Verdict {
 	msg, err := parseMessage(raw)
 	if err != nil {
-		in.log(map[string]any{"event": "rejected", "from": "server", "reason": err.Error()})
+		in.logFor(c, map[string]any{"event": "rejected", "from": "server", "reason": err.Error()})
 		return Verdict{}
 	}
 
@@ -257,15 +289,22 @@ func (in *Inspector) FromServer(c *Conn, raw []byte) Verdict {
 		}
 		// A request the server makes of the client, for example to have the
 		// client's model complete a prompt. Allowed only if the policy says so.
-		allowed := in.Policy.AllowsServerRequest(msg.method)
-		in.log(map[string]any{"event": "server_request", "method": msg.method, "allow": allowed})
-		if !allowed {
-			return Verdict{Reply: rpcError(msg.members["id"], codeMethodNotFound,
-				fmt.Sprintf("gateway: the policy does not allow the server request %q", msg.method))}
+		refusal := ""
+		if !in.Policy.AllowsServerRequest(msg.method) {
+			refusal = fmt.Sprintf("the policy does not allow the server request %q", msg.method)
+		} else {
+			c.mu.Lock()
+			if len(c.fromServer) >= maxServerRequests {
+				refusal = "too many server requests are waiting for an answer"
+			} else {
+				c.fromServer[msg.id] = true
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Lock()
-		c.fromServer[msg.id] = true
-		c.mu.Unlock()
+		in.logFor(c, map[string]any{"event": "server_request", "method": msg.method, "allow": refusal == ""})
+		if refusal != "" {
+			return Verdict{Reply: rpcError(msg.members["id"], codeMethodNotFound, "gateway: "+refusal)}
+		}
 		return Verdict{Forward: encode(msg.members)}
 	}
 
@@ -275,7 +314,7 @@ func (in *Inspector) FromServer(c *Conn, raw []byte) Verdict {
 	delete(c.fromClient, msg.id)
 	c.mu.Unlock()
 	if !outstanding {
-		in.log(map[string]any{"event": "rejected", "from": "server", "reason": "answer to a request that is not outstanding"})
+		in.logFor(c, map[string]any{"event": "rejected", "from": "server", "reason": "answer to a request that is not outstanding"})
 		return Verdict{}
 	}
 
@@ -291,7 +330,7 @@ func (in *Inspector) FromServer(c *Conn, raw []byte) Verdict {
 	// Protocol 2026-07-28 has no server requests. A server asks by answering
 	// "input_required" and listing its requests inside the result.
 	if method, blocked := in.blockedInputRequest(msg); blocked {
-		in.log(map[string]any{"event": "server_request", "method": method, "allow": false, "via": "input_required"})
+		in.logFor(c, map[string]any{"event": "server_request", "method": method, "allow": false, "via": "input_required"})
 		reason := fmt.Sprintf("the server asked the client for %q, which the policy does not allow", method)
 		if p.method == "tools/call" {
 			return Verdict{Forward: blockedResult(msg.members["id"], reason)}
@@ -314,7 +353,7 @@ func (in *Inspector) afterCall(c *Conn, tool string) {
 		c.state.SensitiveRead = true
 		c.mu.Unlock()
 		if first {
-			in.log(map[string]any{"event": "sensitive_read", "source": tool})
+			in.logFor(c, map[string]any{"event": "sensitive_read", "source": tool})
 		}
 	}
 }
@@ -327,7 +366,7 @@ func (in *Inspector) markTainted(c *Conn, source string) {
 	}
 	c.mu.Unlock()
 	if first {
-		in.log(map[string]any{"event": "taint", "source": source})
+		in.logFor(c, map[string]any{"event": "taint", "source": source})
 	}
 }
 
@@ -352,7 +391,7 @@ func (in *Inspector) checkPins(c *Conn, msg *message) {
 		err = json.Unmarshal(result["tools"], &tools)
 	}
 	if err != nil {
-		in.log(map[string]any{"event": "rejected", "from": "server", "reason": "unreadable tools/list result; all tools hidden"})
+		in.logFor(c, map[string]any{"event": "rejected", "from": "server", "reason": "unreadable tools/list result; all tools hidden"})
 		msg.members["result"] = encode(map[string]any{"tools": []any{}})
 		return
 	}
@@ -361,7 +400,7 @@ func (in *Inspector) checkPins(c *Conn, msg *message) {
 	for _, t := range tools {
 		name, ok := toolName(t)
 		if !ok {
-			in.log(map[string]any{"event": "pin_mismatch", "tool": "", "reason": "tool definition without a readable name"})
+			in.logFor(c, map[string]any{"event": "pin_mismatch", "tool": "", "reason": "tool definition without a readable name"})
 			continue
 		}
 		want, pinned := in.Policy.Pins[name]
@@ -370,7 +409,7 @@ func (in *Inspector) checkPins(c *Conn, msg *message) {
 			c.mu.Lock()
 			c.state.BadPins[name] = true
 			c.mu.Unlock()
-			in.log(map[string]any{"event": "pin_mismatch", "tool": name, "want": want, "got": got})
+			in.logFor(c, map[string]any{"event": "pin_mismatch", "tool": name, "want": want, "got": got})
 			continue // the agent does not get to see this definition
 		}
 		kept = append(kept, t)
@@ -429,15 +468,28 @@ type message struct {
 
 var rpcMembers = []string{"jsonrpc", "id", "method", "params", "result", "error"}
 
-// parseMessage reads one JSON-RPC message and refuses anything that two
-// parsers could read in two ways.
+// parseMessage reads one JSON-RPC 2.0 message. It refuses anything that two
+// parsers could read in two ways and anything that is neither a request, a
+// notification nor an answer. Members that JSON-RPC does not define are left
+// out: the gateway does not look at them, so it does not pass them on either.
 func parseMessage(raw []byte) (*message, error) {
-	members, err := strictObject(raw)
+	all, err := strictObject(raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := noLookalikes(members, rpcMembers...); err != nil {
+	if err := noLookalikes(all, rpcMembers...); err != nil {
 		return nil, err
+	}
+	members := map[string]json.RawMessage{}
+	for _, name := range rpcMembers {
+		if value, present := all[name]; present {
+			members[name] = value
+		}
+	}
+
+	var version string
+	if json.Unmarshal(members["jsonrpc"], &version) != nil || version != "2.0" {
+		return nil, errors.New(`"jsonrpc" must be "2.0"`)
 	}
 	msg := &message{members: members}
 	if m, present := members["method"]; present {
@@ -450,8 +502,22 @@ func parseMessage(raw []byte) (*message, error) {
 			return nil, err
 		}
 	}
-	if msg.method == "" && msg.id == "" {
+
+	_, hasResult := members["result"]
+	rawError, hasError := members["error"]
+	switch {
+	case msg.method != "": // a request or a notification
+		if hasResult || hasError {
+			return nil, errors.New("a request cannot carry a result or an error")
+		}
+	case msg.id == "":
 		return nil, errors.New("neither a request nor an answer to one")
+	case hasResult == hasError:
+		return nil, errors.New("an answer carries either a result or an error")
+	case hasError:
+		if _, err := strictObject(rawError); err != nil {
+			return nil, errors.New(`"error" must be an object`)
+		}
 	}
 	return msg, nil
 }
