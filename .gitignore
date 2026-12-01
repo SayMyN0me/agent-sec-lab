@@ -7,3 +7,8 @@
 
 __pycache__/
 *.pyc
+
+# A binary left by "go build" inside gateway/.
+/gateway/gateway
+/gateway/gateway.exe
+*.test
